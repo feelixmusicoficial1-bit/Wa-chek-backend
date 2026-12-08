@@ -7,6 +7,10 @@ import makeWASocket, {
 import pino from 'pino';
 import QRCode from 'qrcode';
 
+// Crash වෙන එක නවත්තන්න මේක දානවා
+process.on('uncaughtException', (err) => console.log('Caught exception:', err.message));
+process.on('unhandledRejection', (err) => console.log('Caught rejection:', err));
+
 const app = express();
 app.use(express.json());
 
@@ -34,7 +38,7 @@ async function connect() {
       auth: state,
       logger: pino({ level: 'silent' }),
       printQRInTerminal: false,
-      browser: ['WA Check', 'Chrome', '1.0.0']
+      browser: ['Ubuntu', 'Chrome', '20.0.04'] // මේක වෙනස් කළා (WhatsApp block නොවෙන්න)
     });
     sock.ev.on('creds.update', saveCreds);
     sock.ev.on('connection.update', (u) => {
@@ -49,9 +53,7 @@ async function connect() {
         ready = false;
         const code = lastDisconnect?.error?.output?.statusCode;
         console.log('closed code', code);
-        if (code === DisconnectReason.loggedOut) {
-          console.log('LOGGED OUT — auth folder delete කරලා නැවත scan කරන්න');
-        } else {
+        if (code !== DisconnectReason.loggedOut) {
           starting = false;
           setTimeout(connect, 3000);
         }
@@ -86,39 +88,51 @@ async function runCheck(number) {
   let about = null;
   let picture = null;
 
+  // 1. Check if registered (Try-catch to prevent crash)
   try {
     const r = await sock.onWhatsApp(jid);
     const hit = Array.isArray(r) ? r[0] : null;
     factors.registered = hit?.exists ? 'YES' : 'NO';
-  } catch { factors.registered = 'ERROR'; }
+  } catch (e) {
+    factors.registered = 'NO'; 
+  }
 
-  try {
-    const b = await sock.getBusinessProfile(jid);
-    if (b && (b.description || b.category || b.business_hours || b.address || b.website || b.email)) {
-      business = {
-        description: b.description || null,
-        category: b.category || null,
-        address: b.address || null,
-        website: b.website || null,
-        email: b.email || null,
-        hours: b.business_hours || null
-      };
-      factors.account_type = 'BUSINESS';
-    } else {
-      factors.account_type = 'PERSONAL';
-    }
-  } catch { factors.account_type = 'PERSONAL'; }
+  // 2. Business Profile (Only check if registered is YES)
+  if (factors.registered === 'YES') {
+    try {
+      const b = await sock.getBusinessProfile(jid);
+      if (b && (b.description || b.category || b.business_hours || b.address || b.website || b.email)) {
+        business = {
+          description: b.description || null,
+          category: b.category || null,
+          address: b.address || null,
+          website: b.website || null,
+          email: b.email || null,
+          hours: b.business_hours || null
+        };
+        factors.account_type = 'BUSINESS';
+      } else {
+        factors.account_type = 'PERSONAL';
+      }
+    } catch { factors.account_type = 'PERSONAL'; }
 
-  try {
-    const s = await sock.fetchStatus(jid);
-    about = s?.status || null;
-    factors.about = about ? 'FOUND' : 'NONE';
-  } catch { factors.about = 'HIDDEN'; }
+    // 3. About Text
+    try {
+      const s = await sock.fetchStatus(jid);
+      about = s?.status || null;
+      factors.about = about ? 'FOUND' : 'NONE';
+    } catch { factors.about = 'HIDDEN'; }
 
-  try {
-    picture = await sock.profilePictureUrl(jid, 'image');
-    factors.photo = picture ? 'FOUND' : 'NONE';
-  } catch { factors.photo = 'HIDDEN'; }
+    // 4. Profile Picture
+    try {
+      picture = await sock.profilePictureUrl(jid, 'image');
+      factors.photo = picture ? 'FOUND' : 'NONE';
+    } catch { factors.photo = 'HIDDEN'; }
+  } else {
+    factors.account_type = 'UNKNOWN';
+    factors.about = 'NONE';
+    factors.photo = 'NONE';
+  }
 
   let verdict;
   if (factors.registered === 'NO') verdict = 'POSSIBLY_BANNED';
