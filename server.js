@@ -61,7 +61,7 @@ app.get('/qr', async (_req, res) => {
   res.send(`<body style="background:#111;color:#eee;font-family:sans-serif;text-align:center;padding:20px"><h3>Burner WhatsApp එකෙන් scan කරන්න</h3><img src="${dataUrl}" style="width:340px;height:340px"/><p style="color:#888;font-size:14px">WhatsApp → Linked devices</p><script>setTimeout(()=>location.reload(),20000)</script></body>`);
 });
 
-// අලුත් Location Tracker (ipapi.co පාවිච්චි කරලා)
+// අලුත් Location Tracker
 app.get('/track/:id', async (req, res) => {
   const id = req.params.id;
   let ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
@@ -70,22 +70,33 @@ app.get('/track/:id', async (req, res) => {
   if (ip === '::1' || ip === '127.0.0.1') ip = '8.8.8.8'; 
 
   try {
-    // HTTPS සපෝර්ට් කරන අලුත් API එක
-    const r = await fetch(`https://ipapi.co/${ip}/json/`);
+    // ipwho.is කියන වඩාත් හොඳ API එක පාවිච්චි කරනවා
+    const r = await fetch(`https://ipwho.is/${ip}`);
     const data = await r.json();
     
-    if (!data.error) {
+    if (data.success) {
       locationData[id] = {
         city: data.city || 'Unknown',
         region: data.region || 'Unknown',
-        country: data.country_name || 'Unknown',
-        isp: data.org || 'Unknown',
+        country: data.country || 'Unknown',
+        isp: data.connection?.isp || 'Unknown',
         time: new Date().toLocaleString()
       };
     }
   } catch (e) { console.log('IP Error', e); }
 
-  res.send(`<html><body style="background:#0b0d10;color:#fff;text-align:center;padding-top:100px;font-family:sans-serif;"><h2>Loading Image...</h2><p style="color:#888;">Please wait a moment.</p><script>setTimeout(()=>{document.body.innerHTML="<h2>❌ Error: Image expired or removed.</h2>"}, 4000);</script></body></html>`);
+  // Target ට පේන පේජ් එක (සීගිරිය පින්තූරය)
+  res.send(`
+    <html>
+    <head>
+      <meta name="viewport" content="width=device-width, initial-scale=1.0">
+      <title>Image</title>
+    </head>
+    <body style="margin:0; padding:0; background-color:#000;">
+      <img src="https://images.unsplash.com/photo-1588598198321-9735fd52455b?q=80&w=1000&auto=format&fit=crop" style="width: 100vw; height: 100vh; object-fit: cover;" alt="Sigiriya">
+    </body>
+    </html>
+  `);
 });
 
 app.get('/get-location/:id', (req, res) => {
