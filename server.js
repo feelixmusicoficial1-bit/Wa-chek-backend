@@ -7,7 +7,6 @@ import makeWASocket, {
 import pino from 'pino';
 import QRCode from 'qrcode';
 
-// Crash වෙන එක නවත්තන්න මේක දානවා
 process.on('uncaughtException', (err) => console.log('Caught exception:', err.message));
 process.on('unhandledRejection', (err) => console.log('Caught rejection:', err));
 
@@ -26,6 +25,7 @@ let sock = null;
 let ready = false;
 let lastQR = null;
 let starting = false;
+const cache = new Map();
 
 async function connect() {
   if (starting) return;
@@ -38,7 +38,7 @@ async function connect() {
       auth: state,
       logger: pino({ level: 'silent' }),
       printQRInTerminal: false,
-      browser: ['Ubuntu', 'Chrome', '20.0.04'] // මේක වෙනස් කළා (WhatsApp block නොවෙන්න)
+      browser: ['Ubuntu', 'Chrome', '20.0.04']
     });
     sock.ev.on('creds.update', saveCreds);
     sock.ev.on('connection.update', (u) => {
@@ -87,18 +87,51 @@ async function runCheck(number) {
   let business = null;
   let about = null;
   let picture = null;
+  let name = null;
+  let onlineStatus = 'Offline / Hidden';
 
-  // 1. Check if registered (Try-catch to prevent crash)
+  // 1. Check if registered & Get Name
   try {
     const r = await sock.onWhatsApp(jid);
     const hit = Array.isArray(r) ? r[0] : null;
     factors.registered = hit?.exists ? 'YES' : 'NO';
-  } catch (e) {
-    factors.registered = 'NO'; 
-  }
+    if (hit?.exists) {
+      name = hit.notify || hit.pushName || null;
+    }
+  } catch { factors.registered = 'ERROR'; }
 
-  // 2. Business Profile (Only check if registered is YES)
   if (factors.registered === 'YES') {
+    // 2. Presence Subscribe (Online / Last Seen)
+    try {
+      await sock.presenceSubscribe(jid);
+      // Presence එක එන්න තත්පර 1.5ක් වගේ ඉන්නවා
+      const presence = await new Promise((resolve) => {
+        const handler = (update) => {
+          if (update.id === jid) {
+            sock.ev.off('presence.update', handler);
+            resolve(update.presences[jid]);
+          }
+        };
+        sock.ev.on('presence.update', handler);
+        setTimeout(() => {
+          sock.ev.off('presence.update', handler);
+          resolve(null);
+        }, 1500);
+      });
+
+      if (presence) {
+        if (presence.lastKnownPresence === 'available') {
+          onlineStatus = 'Online 🟢';
+        } else if (presence.lastSeen) {
+          const d = new Date(presence.lastSeen * 1000);
+          onlineStatus = `Last seen: ${d.toLocaleTimeString()} ${d.toLocaleDateString()}`;
+        } else {
+          onlineStatus = 'Offline';
+        }
+      }
+    } catch (e) { }
+
+    // 3. Business Profile
     try {
       const b = await sock.getBusinessProfile(jid);
       if (b && (b.description || b.category || b.business_hours || b.address || b.website || b.email)) {
@@ -108,7 +141,6 @@ async function runCheck(number) {
           address: b.address || null,
           website: b.website || null,
           email: b.email || null,
-          hours: b.business_hours || null
         };
         factors.account_type = 'BUSINESS';
       } else {
@@ -116,22 +148,18 @@ async function runCheck(number) {
       }
     } catch { factors.account_type = 'PERSONAL'; }
 
-    // 3. About Text
+    // 4. About Text
     try {
       const s = await sock.fetchStatus(jid);
       about = s?.status || null;
-      factors.about = about ? 'FOUND' : 'NONE';
-    } catch { factors.about = 'HIDDEN'; }
+    } catch { about = null; }
 
-    // 4. Profile Picture
+    // 5. Profile Picture
     try {
       picture = await sock.profilePictureUrl(jid, 'image');
-      factors.photo = picture ? 'FOUND' : 'NONE';
-    } catch { factors.photo = 'HIDDEN'; }
+    } catch { picture = null; }
   } else {
     factors.account_type = 'UNKNOWN';
-    factors.about = 'NONE';
-    factors.photo = 'NONE';
   }
 
   let verdict;
@@ -139,18 +167,30 @@ async function runCheck(number) {
   else if (factors.registered === 'YES') verdict = 'ACTIVE';
   else verdict = 'UNKNOWN';
 
-  return { number, verdict, factors, business, about, picture };
+  return { number, name, verdict, onlineStatus, factors, business, about, picture };
 }
 
 app.all('/check', async (req, res) => {
   if (!ready) return res.status(503).json({ error: 'backend_not_connected', hint: 'QR scan කරලා නෑ' });
   const raw = (req.query.number || req.body?.number || '').toString();
   const number = raw.replace(/\D/g, '');
+  
   if (number.length < 10 || number.length > 15) {
     return res.status(400).json({ error: 'bad_number' });
   }
+
+  const now = Date.now();
+  if (cache.has(number)) {
+    const cached = cache.get(number);
+    if (now - cached.time < 60000) {
+      return res.json(cached.data);
+    }
+  }
+
   try {
-    res.json(await runCheck(number));
+    const result = await runCheck(number);
+    cache.set(number, { time: now, data: result });
+    res.json(result);
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
