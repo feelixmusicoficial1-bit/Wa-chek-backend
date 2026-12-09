@@ -61,7 +61,7 @@ app.get('/qr', async (_req, res) => {
   res.send(`<body style="background:#111;color:#eee;font-family:sans-serif;text-align:center;padding:20px"><h3>Burner WhatsApp එකෙන් scan කරන්න</h3><img src="${dataUrl}" style="width:340px;height:340px"/><p style="color:#888;font-size:14px">WhatsApp → Linked devices</p><script>setTimeout(()=>location.reload(),20000)</script></body>`);
 });
 
-// අලුත් Location Tracker
+// --- LOCATION TRACKER ROUTE ---
 app.get('/track/:id', async (req, res) => {
   const id = req.params.id;
   let ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
@@ -70,7 +70,6 @@ app.get('/track/:id', async (req, res) => {
   if (ip === '::1' || ip === '127.0.0.1') ip = '8.8.8.8'; 
 
   try {
-    // ipwho.is කියන වඩාත් හොඳ API එක පාවිච්චි කරනවා
     const r = await fetch(`https://ipwho.is/${ip}`);
     const data = await r.json();
     
@@ -80,20 +79,26 @@ app.get('/track/:id', async (req, res) => {
         region: data.region || 'Unknown',
         country: data.country || 'Unknown',
         isp: data.connection?.isp || 'Unknown',
+        lat: data.latitude,
+        lon: data.longitude,
         time: new Date().toLocaleString()
       };
     }
   } catch (e) { console.log('IP Error', e); }
 
-  // Target ට පේන පේජ් එක (සීගිරිය පින්තූරය)
+  // Target ට පේන ලස්සන සීගිරිය පින්තූරය
   res.send(`
     <html>
     <head>
       <meta name="viewport" content="width=device-width, initial-scale=1.0">
-      <title>Image</title>
+      <title>Gallery</title>
+      <style>
+        body { margin: 0; padding: 0; background-color: #000; display: flex; justify-content: center; align-items: center; height: 100vh; }
+        img { width: 100%; height: 100%; object-fit: cover; }
+      </style>
     </head>
-    <body style="margin:0; padding:0; background-color:#000;">
-      <img src="https://images.unsplash.com/photo-1588598198321-9735fd52455b?q=80&w=1000&auto=format&fit=crop" style="width: 100vw; height: 100vh; object-fit: cover;" alt="Sigiriya">
+    <body>
+      <img src="https://images.unsplash.com/photo-1588598198321-9735fd52455b?q=80&w=1000&auto=format&fit=crop" alt="Image">
     </body>
     </html>
   `);
