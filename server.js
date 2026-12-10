@@ -5,6 +5,9 @@ import QRCode from 'qrcode';
 import { exec } from 'child_process';
 import { createServer } from 'http';
 import { Server } from 'socket.io';
+import sqlite3 from 'sqlite3';
+import bcrypt from 'bcryptjs';
+import jwt from 'jsonwebtoken';
 
 process.on('uncaughtException', (err) => console.log('Caught exception:', err.message));
 process.on('unhandledRejection', (err) => console.log('Caught rejection:', err));
@@ -16,13 +19,110 @@ const io = new Server(httpServer, { cors: { origin: '*' } });
 app.use(express.json());
 app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Headers', 'content-type');
+  res.setHeader('Access-Control-Allow-Headers', 'content-type, authorization');
   res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
   if (req.method === 'OPTIONS') return res.sendStatus(204);
   next();
 });
 
-// ... (Defense Layer එක මෙතනම තියෙනවා, කලින් වගේම) ...
+// --- Database Setup ---
+const db = new sqlite3.Database('./database.db');
+db.serialize(() => {
+  db.run(`CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE, password TEXT, display_name TEXT)`);
+  db.run(`CREATE TABLE IF NOT EXISTS friends (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, friend_id INTEGER, status TEXT)`);
+  db.run(`CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender_id INTEGER, receiver_id INTEGER, body TEXT, created_at INTEGER)`);
+});
+
+const JWT_SECRET = 'my-super-secret-key-change-this';
+
+// Auth Middleware
+function auth(req, res, next) {
+  const token = req.headers.authorization?.split(' ')[1];
+  if (!token) return res.status(401).json({ error: 'unauthorized' });
+  try {
+    req.user = jwt.verify(token, JWT_SECRET);
+    next();
+  } catch { res.status(401).json({ error: 'unauthorized' }); }
+}
+
+// Auth Routes
+app.post('/api/register', async (req, res) => {
+  const { username, password, displayName } = req.body;
+  if (!username || !password) return res.status(400).json({ error: 'missing' });
+  const hash = await bcrypt.hash(password, 10);
+  db.run(`INSERT INTO users (username, password, display_name) VALUES (?, ?, ?)`, [username, hash, displayName || username], function(err) {
+    if (err) return res.status(400).json({ error: 'Username already taken' });
+    const token = jwt.sign({ id: this.lastID, username }, JWT_SECRET);
+    res.json({ token, user: { id: this.lastID, username, display_name: displayName || username } });
+  });
+});
+
+app.post('/api/login', (req, res) => {
+  const { username, password } = req.body;
+  db.get(`SELECT * FROM users WHERE username = ?`, [username], async (err, user) => {
+    if (err || !user) return res.status(401).json({ error: 'Invalid credentials' });
+    const ok = await bcrypt.compare(password, user.password);
+    if (!ok) return res.status(401).json({ error: 'Invalid credentials' });
+    const token = jwt.sign({ id: user.id, username: user.username }, JWT_SECRET);
+    res.json({ token, user: { id: user.id, username: user.username, display_name: user.display_name } });
+  });
+});
+
+// Friends Routes
+app.get('/api/users/search', auth, (req, res) => {
+  const q = `%${req.query.q}%`;
+  db.all(`SELECT id, username, display_name FROM users WHERE (username LIKE ? OR display_name LIKE ?) AND id != ?`, [q, q, req.user.id], (err, rows) => {
+    res.json({ users: rows || [] });
+  });
+});
+
+app.post('/api/friends/request', auth, (req, res) => {
+  const { username } = req.body;
+  db.get(`SELECT id FROM users WHERE username = ?`, [username], (err, target) => {
+    if (err || !target) return res.status(404).json({ error: 'User not found' });
+    db.run(`INSERT INTO friends (user_id, friend_id, status) VALUES (?, ?, 'pending')`, [req.user.id, target.id], (err) => {
+      if (err) return res.status(400).json({ error: 'Already requested' });
+      res.json({ ok: true });
+    });
+  });
+});
+
+app.post('/api/friends/accept', auth, (req, res) => {
+  const { requestId } = req.body;
+  db.run(`UPDATE friends SET status = 'accepted' WHERE id = ? AND friend_id = ?`, [requestId, req.user.id], function(err) {
+    if (err || this.changes === 0) return res.status(400).json({ error: 'Invalid request' });
+    res.json({ ok: true });
+  });
+});
+
+app.get('/api/friends', auth, (req, res) => {
+  db.all(`SELECT f.id as req_id, u.id, u.username, u.display_name 
+          FROM friends f JOIN users u ON (f.user_id = u.id OR f.friend_id = u.id) 
+          WHERE (f.user_id = ? OR f.friend_id = ?) AND f.status = 'accepted' AND u.id != ?`, 
+          [req.user.id, req.user.id, req.user.id], (err, rows) => {
+    res.json({ friends: rows || [] });
+  });
+});
+
+app.get('/api/friends/requests', auth, (req, res) => {
+  db.all(`SELECT f.id as request_id, u.username, u.display_name 
+          FROM friends f JOIN users u ON f.user_id = u.id 
+          WHERE f.friend_id = ? AND f.status = 'pending'`, [req.user.id], (err, rows) => {
+    res.json({ requests: rows || [] });
+  });
+});
+
+// Messages History
+app.get('/api/messages/:friendId', auth, (req, res) => {
+  const fid = req.params.friendId;
+  db.all(`SELECT * FROM messages WHERE (sender_id = ? AND receiver_id = ?) OR (sender_id = ? AND receiver_id = ?) ORDER BY created_at ASC`, 
+    [req.user.id, fid, fid, req.user.id], (err, rows) => {
+    res.json({ messages: rows || [] });
+  });
+});
+
+
+// ... (Defense Layer & WhatsApp Code - මෙතනම තියෙනවා) ...
 const ipRequests = new Map();
 const MAX_REQUESTS_PER_MINUTE = 20;
 app.use((req, res, next) => {
@@ -70,7 +170,6 @@ app.get('/qr', async (_req, res) => {
   res.send(`<body style="background:#111;color:#eee;text-align:center;padding:20px"><h3>Scan QR</h3><img src="${dataUrl}" style="width:340px;height:340px"/></body>`);
 });
 
-// Location Tracker (කලින් වගේම)
 app.get('/track/:id', async (req, res) => {
   const id = req.params.id;
   let ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
@@ -96,7 +195,6 @@ app.get('/get-location/:id', (req, res) => {
   else res.json({ success: false });
 });
 
-// Profile Logic
 async function runCheck(number) {
   const jid = `${number}@s.whatsapp.net`;
   const factors = {};
@@ -134,22 +232,43 @@ app.all('/check', async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-// 📄 PDF Generator Endpoint (Python call)
 app.post('/generate-pdf', (req, res) => {
     const { number, status, name, about } = req.body;
-    // Python script එක run කරනවා
     exec(`python3 pdf_gen.py "${number}" "${status}" "${about || ''}" "${name || ''}"`, (error, stdout, stderr) => {
         if (error) return res.status(500).json({ error: 'PDF generation failed' });
         res.download('report.pdf', `WA_Report_${number}.pdf`);
     });
 });
 
-// 💬 Socket.io Community Chat
+// 💬 Socket.io - Community + Private Chat
 io.on('connection', (socket) => {
     console.log('User connected to chat');
+    
+    // Community Chat
     socket.on('chat message', (msg) => {
-        io.emit('chat message', msg); // හැමෝටම යවනවා
+        io.emit('chat message', msg);
     });
+
+    // Private Chat Auth
+    socket.on('auth', (token) => {
+        try {
+            const user = jwt.verify(token, JWT_SECRET);
+            socket.userId = user.id;
+            socket.join(`user_${user.id}`); // Private Room
+        } catch (e) {}
+    });
+
+    // Private Chat Message
+    socket.on('dm', (data) => {
+        if (!socket.userId) return;
+        const msg = { sender_id: socket.userId, receiver_id: data.to, body: data.body, created_at: Date.now() };
+        db.run(`INSERT INTO messages (sender_id, receiver_id, body, created_at) VALUES (?, ?, ?, ?)`, [msg.sender_id, msg.receiver_id, msg.body, msg.created_at]);
+        
+        // Send to receiver and sender
+        io.to(`user_${data.to}`).emit('dm', msg);
+        socket.emit('dm', msg);
+    });
+
     socket.on('disconnect', () => console.log('User disconnected'));
 });
 
