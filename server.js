@@ -25,7 +25,7 @@ app.use((req, res, next) => {
   next();
 });
 
-// --- JSON Database Setup (No Install Needed) ---
+// --- JSON Database Setup ---
 const DB_FILE = 'database.json';
 let db = { users: [], friends: [], messages: [] };
 if (fs.existsSync(DB_FILE)) {
@@ -35,7 +35,6 @@ const saveDB = () => fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
 
 const JWT_SECRET = 'my-super-secret-key-change-this';
 
-// Auth Middleware
 function auth(req, res, next) {
   const token = req.headers.authorization?.split(' ')[1];
   if (!token) return res.status(401).json({ error: 'unauthorized' });
@@ -117,29 +116,13 @@ app.get('/api/friends/requests', auth, (req, res) => {
   res.json({ requests });
 });
 
-// Messages History
 app.get('/api/messages/:friendId', auth, (req, res) => {
   const fid = Number(req.params.friendId);
   const msgs = db.messages.filter(m => (m.sender_id === req.user.id && m.receiver_id === fid) || (m.sender_id === fid && m.receiver_id === req.user.id));
   res.json({ messages: msgs });
 });
 
-
-// ... (Defense Layer & WhatsApp Code - මෙතනම තියෙනවා) ...
-const ipRequests = new Map();
-const MAX_REQUESTS_PER_MINUTE = 20;
-app.use((req, res, next) => {
-    const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
-    if (!ipRequests.has(ip)) ipRequests.set(ip, { count: 1, time: Date.now() });
-    else {
-        const data = ipRequests.get(ip);
-        if (Date.now() - data.time > 60000) ipRequests.set(ip, { count: 1, time: Date.now() });
-        else { data.count++; if (data.count > MAX_REQUESTS_PER_MINUTE) return res.status(429).json({ error: 'Too many requests' }); }
-    }
-    next();
-});
-setInterval(() => { for (let [key, value] of ipRequests.entries()) { if (Date.now() - value.time > 60000) ipRequests.delete(key); } }, 10000);
-
+// WhatsApp Checker
 let sock = null, ready = false, lastQR = null, starting = false;
 const cache = new Map();
 const locationData = {}; 
@@ -193,6 +176,7 @@ app.post('/gps/:id', (req, res) => {
   }
   res.json({ success: true });
 });
+
 app.get('/get-location/:id', (req, res) => {
   if (locationData[req.params.id]) res.json({ success: true, data: locationData[req.params.id] });
   else res.json({ success: false });
@@ -243,16 +227,10 @@ app.post('/generate-pdf', (req, res) => {
     });
 });
 
-// 💬 Socket.io - Community + Private Chat
+// Socket.io Chat
 io.on('connection', (socket) => {
-    console.log('User connected to chat');
-    
-    // Community Chat
-    socket.on('chat message', (msg) => {
-        io.emit('chat message', msg);
-    });
+    socket.on('chat message', (msg) => { io.emit('chat message', msg); });
 
-    // Private Chat Auth
     socket.on('auth', (token) => {
         try {
             const user = jwt.verify(token, JWT_SECRET);
@@ -261,18 +239,13 @@ io.on('connection', (socket) => {
         } catch (e) {}
     });
 
-    // Private Chat Message
     socket.on('dm', (data) => {
         if (!socket.userId) return;
         const msg = { sender_id: socket.userId, receiver_id: data.to, body: data.body, created_at: Date.now() };
-        
         db.messages.push(msg); saveDB();
-        
         io.to(`user_${data.to}`).emit('dm', msg);
         socket.emit('dm', msg);
     });
-
-    socket.on('disconnect', () => console.log('User disconnected'));
 });
 
 const port = process.env.PORT || 3000;
