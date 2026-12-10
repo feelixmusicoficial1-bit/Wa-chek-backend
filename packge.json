@@ -2,16 +2,15 @@
   "name": "wa-check-backend",
   "version": "1.0.0",
   "type": "module",
-  "engines": { "node": "20.x" },
   "scripts": { "start": "node server.js" },
   "dependencies": {
     "@whiskeysockets/baileys": "^6.7.9",
     "express": "^4.19.2",
     "pino": "^9.5.0",
     "qrcode": "^1.5.4",
-    "sqlite3": "^5.1.7",
     "bcryptjs": "^2.4.3",
     "jsonwebtoken": "^9.0.2",
-    "cors": "^2.8.5"
+    "cors": "^2.8.5",
+    "socket.io": "^4.8.1"
   }
 }
