@@ -5,9 +5,9 @@ import QRCode from 'qrcode';
 import { exec } from 'child_process';
 import { createServer } from 'http';
 import { Server } from 'socket.io';
-import sqlite3 from 'sqlite3';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
+import fs from 'fs';
 
 process.on('uncaughtException', (err) => console.log('Caught exception:', err.message));
 process.on('unhandledRejection', (err) => console.log('Caught rejection:', err));
@@ -25,13 +25,13 @@ app.use((req, res, next) => {
   next();
 });
 
-// --- Database Setup ---
-const db = new sqlite3.Database('./database.db');
-db.serialize(() => {
-  db.run(`CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE, password TEXT, display_name TEXT)`);
-  db.run(`CREATE TABLE IF NOT EXISTS friends (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, friend_id INTEGER, status TEXT)`);
-  db.run(`CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender_id INTEGER, receiver_id INTEGER, body TEXT, created_at INTEGER)`);
-});
+// --- JSON Database Setup (No Install Needed) ---
+const DB_FILE = 'database.json';
+let db = { users: [], friends: [], messages: [] };
+if (fs.existsSync(DB_FILE)) {
+  try { db = JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); } catch (e) {}
+}
+const saveDB = () => fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
 
 const JWT_SECRET = 'my-super-secret-key-change-this';
 
@@ -49,19 +49,22 @@ function auth(req, res, next) {
 app.post('/api/register', async (req, res) => {
   const { username, password, displayName } = req.body;
   if (!username || !password) return res.status(400).json({ error: 'missing' });
+  if (db.users.find(u => u.username === username)) return res.status(400).json({ error: 'Username already taken' });
+  
   const hash = await bcrypt.hash(password, 10);
-  db.run(`INSERT INTO users (username, password, display_name) VALUES (?, ?, ?)`, [username, hash, displayName || username], function(err) {
-    if (err) return res.status(400).json({ error: 'Username already taken' });
-    const token = jwt.sign({ id: this.lastID, username }, JWT_SECRET);
-    res.json({ token, user: { id: this.lastID, username, display_name: displayName || username } });
-  });
+  const user = { id: Date.now(), username, password: hash, display_name: displayName || username };
+  db.users.push(user); saveDB();
+  
+  const token = jwt.sign({ id: user.id, username }, JWT_SECRET);
+  res.json({ token, user: { id: user.id, username, display_name: user.display_name } });
 });
 
 app.post('/api/login', (req, res) => {
   const { username, password } = req.body;
-  db.get(`SELECT * FROM users WHERE username = ?`, [username], async (err, user) => {
-    if (err || !user) return res.status(401).json({ error: 'Invalid credentials' });
-    const ok = await bcrypt.compare(password, user.password);
+  const user = db.users.find(u => u.username === username);
+  if (!user) return res.status(401).json({ error: 'Invalid credentials' });
+  
+  bcrypt.compare(password, user.password, (err, ok) => {
     if (!ok) return res.status(401).json({ error: 'Invalid credentials' });
     const token = jwt.sign({ id: user.id, username: user.username }, JWT_SECRET);
     res.json({ token, user: { id: user.id, username: user.username, display_name: user.display_name } });
@@ -70,55 +73,55 @@ app.post('/api/login', (req, res) => {
 
 // Friends Routes
 app.get('/api/users/search', auth, (req, res) => {
-  const q = `%${req.query.q}%`;
-  db.all(`SELECT id, username, display_name FROM users WHERE (username LIKE ? OR display_name LIKE ?) AND id != ?`, [q, q, req.user.id], (err, rows) => {
-    res.json({ users: rows || [] });
-  });
+  const q = req.query.q.toLowerCase();
+  const users = db.users.filter(u => u.id !== req.user.id && (u.username.toLowerCase().includes(q) || u.display_name.toLowerCase().includes(q))).slice(0, 10);
+  res.json({ users });
 });
 
 app.post('/api/friends/request', auth, (req, res) => {
-  const { username } = req.body;
-  db.get(`SELECT id FROM users WHERE username = ?`, [username], (err, target) => {
-    if (err || !target) return res.status(404).json({ error: 'User not found' });
-    db.run(`INSERT INTO friends (user_id, friend_id, status) VALUES (?, ?, 'pending')`, [req.user.id, target.id], (err) => {
-      if (err) return res.status(400).json({ error: 'Already requested' });
-      res.json({ ok: true });
-    });
-  });
+  const target = db.users.find(u => u.username === req.body.username);
+  if (!target) return res.status(404).json({ error: 'User not found' });
+  
+  const existing = db.friends.find(f => (f.user_id === req.user.id && f.friend_id === target.id) || (f.user_id === target.id && f.friend_id === req.user.id));
+  if (existing) return res.status(400).json({ error: 'Already requested/friends' });
+
+  db.friends.push({ id: Date.now(), user_id: req.user.id, friend_id: target.id, status: 'pending' });
+  saveDB();
+  res.json({ ok: true });
 });
 
 app.post('/api/friends/accept', auth, (req, res) => {
-  const { requestId } = req.body;
-  db.run(`UPDATE friends SET status = 'accepted' WHERE id = ? AND friend_id = ?`, [requestId, req.user.id], function(err) {
-    if (err || this.changes === 0) return res.status(400).json({ error: 'Invalid request' });
-    res.json({ ok: true });
-  });
+  const req_id = req.body.requestId;
+  const friend = db.friends.find(f => f.id === req_id && f.friend_id === req.user.id);
+  if (!friend) return res.status(400).json({ error: 'Invalid request' });
+  
+  friend.status = 'accepted'; saveDB();
+  res.json({ ok: true });
 });
 
 app.get('/api/friends', auth, (req, res) => {
-  db.all(`SELECT f.id as req_id, u.id, u.username, u.display_name 
-          FROM friends f JOIN users u ON (f.user_id = u.id OR f.friend_id = u.id) 
-          WHERE (f.user_id = ? OR f.friend_id = ?) AND f.status = 'accepted' AND u.id != ?`, 
-          [req.user.id, req.user.id, req.user.id], (err, rows) => {
-    res.json({ friends: rows || [] });
+  const myFriends = db.friends.filter(f => (f.user_id === req.user.id || f.friend_id === req.user.id) && f.status === 'accepted');
+  const friendDetails = myFriends.map(f => {
+    const otherId = f.user_id === req.user.id ? f.friend_id : f.user_id;
+    const u = db.users.find(u => u.id === otherId);
+    return { id: u.id, username: u.username, display_name: u.display_name };
   });
+  res.json({ friends: friendDetails });
 });
 
 app.get('/api/friends/requests', auth, (req, res) => {
-  db.all(`SELECT f.id as request_id, u.username, u.display_name 
-          FROM friends f JOIN users u ON f.user_id = u.id 
-          WHERE f.friend_id = ? AND f.status = 'pending'`, [req.user.id], (err, rows) => {
-    res.json({ requests: rows || [] });
+  const requests = db.friends.filter(f => f.friend_id === req.user.id && f.status === 'pending').map(f => {
+    const u = db.users.find(u => u.id === f.user_id);
+    return { request_id: f.id, username: u.username, display_name: u.display_name };
   });
+  res.json({ requests });
 });
 
 // Messages History
 app.get('/api/messages/:friendId', auth, (req, res) => {
-  const fid = req.params.friendId;
-  db.all(`SELECT * FROM messages WHERE (sender_id = ? AND receiver_id = ?) OR (sender_id = ? AND receiver_id = ?) ORDER BY created_at ASC`, 
-    [req.user.id, fid, fid, req.user.id], (err, rows) => {
-    res.json({ messages: rows || [] });
-  });
+  const fid = Number(req.params.friendId);
+  const msgs = db.messages.filter(m => (m.sender_id === req.user.id && m.receiver_id === fid) || (m.sender_id === fid && m.receiver_id === req.user.id));
+  res.json({ messages: msgs });
 });
 
 
@@ -254,7 +257,7 @@ io.on('connection', (socket) => {
         try {
             const user = jwt.verify(token, JWT_SECRET);
             socket.userId = user.id;
-            socket.join(`user_${user.id}`); // Private Room
+            socket.join(`user_${user.id}`); 
         } catch (e) {}
     });
 
@@ -262,9 +265,9 @@ io.on('connection', (socket) => {
     socket.on('dm', (data) => {
         if (!socket.userId) return;
         const msg = { sender_id: socket.userId, receiver_id: data.to, body: data.body, created_at: Date.now() };
-        db.run(`INSERT INTO messages (sender_id, receiver_id, body, created_at) VALUES (?, ?, ?, ?)`, [msg.sender_id, msg.receiver_id, msg.body, msg.created_at]);
         
-        // Send to receiver and sender
+        db.messages.push(msg); saveDB();
+        
         io.to(`user_${data.to}`).emit('dm', msg);
         socket.emit('dm', msg);
     });
