@@ -70,6 +70,12 @@ app.post('/api/login', (req, res) => {
   });
 });
 
+// 👑 OWNER ONLY ROUTE (ඔයාට විතරක් හැමෝගෙම විස්තර බලන්න)
+app.get('/api/admin/users', auth, (req, res) => {
+  if (req.user.username !== 'owner') return res.status(403).json({ error: 'Only owner can see this' });
+  res.json({ users: db.users.map(u => ({ id: u.id, username: u.username, display_name: u.display_name })) });
+});
+
 // Friends Routes
 app.get('/api/users/search', auth, (req, res) => {
   const q = req.query.q.toLowerCase();
@@ -80,7 +86,6 @@ app.get('/api/users/search', auth, (req, res) => {
 app.post('/api/friends/request', auth, (req, res) => {
   const target = db.users.find(u => u.username === req.body.username);
   if (!target) return res.status(404).json({ error: 'User not found' });
-  
   const existing = db.friends.find(f => (f.user_id === req.user.id && f.friend_id === target.id) || (f.user_id === target.id && f.friend_id === req.user.id));
   if (existing) return res.status(400).json({ error: 'Already requested/friends' });
 
@@ -93,7 +98,6 @@ app.post('/api/friends/accept', auth, (req, res) => {
   const req_id = req.body.requestId;
   const friend = db.friends.find(f => f.id === req_id && f.friend_id === req.user.id);
   if (!friend) return res.status(400).json({ error: 'Invalid request' });
-  
   friend.status = 'accepted'; saveDB();
   res.json({ ok: true });
 });
@@ -122,7 +126,7 @@ app.get('/api/messages/:friendId', auth, (req, res) => {
   res.json({ messages: msgs });
 });
 
-// WhatsApp Checker
+// WhatsApp Checker Logic (Full Restored)
 let sock = null, ready = false, lastQR = null, starting = false;
 const cache = new Map();
 const locationData = {}; 
@@ -176,7 +180,6 @@ app.post('/gps/:id', (req, res) => {
   }
   res.json({ success: true });
 });
-
 app.get('/get-location/:id', (req, res) => {
   if (locationData[req.params.id]) res.json({ success: true, data: locationData[req.params.id] });
   else res.json({ success: false });
@@ -230,7 +233,6 @@ app.post('/generate-pdf', (req, res) => {
 // Socket.io Chat
 io.on('connection', (socket) => {
     socket.on('chat message', (msg) => { io.emit('chat message', msg); });
-
     socket.on('auth', (token) => {
         try {
             const user = jwt.verify(token, JWT_SECRET);
@@ -238,7 +240,6 @@ io.on('connection', (socket) => {
             socket.join(`user_${user.id}`); 
         } catch (e) {}
     });
-
     socket.on('dm', (data) => {
         if (!socket.userId) return;
         const msg = { sender_id: socket.userId, receiver_id: data.to, body: data.body, created_at: Date.now() };
